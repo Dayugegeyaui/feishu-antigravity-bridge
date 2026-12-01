@@ -1,0 +1,223 @@
+"""主程序：把飞书消息转发给 Antigravity，并把执行进度实时推回飞书。
+
+运行：python3 -m bridge.main
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from .antigravity_client import AntigravityClient, AntigravityError, HubInfo, Turn
+from .cards import answer_card, error_card, help_card, progress_card
+from .channels.feishu import (
+    FeishuAPI,
+    FeishuLongConnection,
+    IncomingMessage,
+    ensure_domestic_bypass,
+)
+from .config import Config, bypass_proxy_for_domestic
+from .session import SessionStore
+
+log = logging.getLogger("bridge")
+
+
+@dataclass
+class Job:
+    msg: IncomingMessage
+
+
+class Bridge:
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.sessions = SessionStore()
+        self.api = FeishuAPI(cfg.feishu.app_id, cfg.feishu.app_secret)
+        self._queues: dict[str, queue.Queue] = {}
+        self._workers: dict[str, threading.Thread] = {}
+        self._qlock = threading.Lock()
+        self._ag: AntigravityClient | None = None
+
+    # ---------- Antigravity 客户端（惰性 + 自动重连） ----------
+
+    def ag(self) -> AntigravityClient:
+        if self._ag is None or not self._ag.health():
+            self._ag = AntigravityClient(HubInfo.discover(), model=self.cfg.bridge.model)
+        return self._ag
+
+    # ---------- 入口 ----------
+
+    def on_message(self, msg: IncomingMessage) -> None:
+        allowed = self.cfg.feishu.allowed_open_ids
+        if allowed and msg.sender_open_id not in allowed:
+            log.warning("拒绝未授权用户 %s", msg.sender_open_id)
+            self.api.reply_text(msg.message_id, "没有权限使用该机器人。")
+            return
+        with self._qlock:
+            q = self._queues.get(msg.chat_id)
+            if q is None:
+                q = queue.Queue()
+                self._queues[msg.chat_id] = q
+            q.put(Job(msg=msg))
+            w = self._workers.get(msg.chat_id)
+            if w is None or not w.is_alive():
+                t = threading.Thread(target=self._worker, args=(msg.chat_id, q), daemon=True)
+                self._workers[msg.chat_id] = t
+                t.start()
+
+    def _worker(self, chat_id: str, q: queue.Queue) -> None:
+        while True:
+            try:
+                job = q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self._handle(job)
+            except Exception:
+                log.exception("处理失败 chat=%s", chat_id)
+            finally:
+                q.task_done()
+
+    # ---------- 单条消息处理 ----------
+
+    def _handle(self, job: Job) -> None:
+        msg = job.msg
+        text = msg.text.strip()
+        low = text.lower()
+
+        if low in ("/help", "help", "帮助"):
+            self.api.send_card(msg.chat_id, help_card())
+            return
+        if low in ("/new", "新会话"):
+            self.sessions.reset(msg.chat_id)
+            self.api.reply_text(msg.message_id, "已开启新会话，上下文已清空。")
+            return
+        if low in ("/status", "状态"):
+            st = self.sessions.get(msg.chat_id)
+            info = ("当前会话: " + (st.conversation_id or "（还没有）"))
+            self.api.reply_text(msg.message_id, info)
+            return
+
+        started = time.time()
+        st = self.sessions.get(msg.chat_id)
+        reuse = bool(st.conversation_id)
+
+        # 先发一张进度卡，用它做后续原地更新
+        card_id = self.api.send_card(
+            msg.chat_id,
+            progress_card("Antigravity" + ("（继续会话）" if reuse else "（新会话）"), ["收到指令，正在启动…"]),
+        )
+
+        try:
+            client = self.ag()
+            if reuse:
+                try:
+                    client.send_message(st.conversation_id, text, title=text[:40])
+                    cid = st.conversation_id
+                except AntigravityError:
+                    cid = client.new_conversation(text, title=text[:40])
+            else:
+                cid = client.new_conversation(text, title=text[:40])
+
+            self.sessions.update(msg.chat_id, cid, msg.sender_open_id)
+
+            last_push = [0.0]
+
+            def on_update(turn: Turn) -> None:
+                now = time.time()
+                if now - last_push[0] < self.cfg.bridge.progress_interval and not turn.finished:
+                    return
+                last_push[0] = now
+                self.api.patch_card(
+                    card_id,
+                    progress_card("Antigravity", turn.progress_lines, done=turn.finished,
+                                  elapsed=now - started),
+                )
+
+            turn = client.poll_turn(
+                cid,
+                on_update=on_update,
+                interval=self.cfg.bridge.progress_interval,
+                max_wait=self.cfg.bridge.max_turn_wait,
+            )
+            elapsed = time.time() - started
+            if turn.failed:
+                self.api.patch_card(
+                    card_id,
+                    error_card("Antigravity 执行失败", _friendly_error(turn.error_text)),
+                )
+            elif turn.final_text:
+                self.api.patch_card(card_id, answer_card("Antigravity", turn.final_text, turn.progress_lines, elapsed))
+            else:
+                self.api.patch_card(
+                    card_id,
+                    progress_card("Antigravity", turn.progress_lines, done=True, elapsed=elapsed),
+                )
+        except AntigravityError as exc:
+            log.error("Antigravity 调用失败: %s", exc)
+            self.api.patch_card(card_id, error_card("Antigravity 不可用", str(exc)))
+        except Exception as exc:
+            log.exception("执行出错")
+            self.api.patch_card(card_id, error_card("执行出错", str(exc)))
+
+    # ---------- 启动 ----------
+
+    def run(self) -> None:
+        if not self.cfg.feishu.app_id or not self.cfg.feishu.app_secret:
+            log.error("缺少 feishu.app_id / app_secret，请先填 config/config.json")
+            sys.exit(2)
+        # 启动前确认 Antigravity 可用
+        try:
+            hub = HubInfo.discover()
+            ok = AntigravityClient(hub).health()
+            log.info("Antigravity hub=%s health=%s", hub.addr, ok)
+            if not ok:
+                log.warning("Antigravity 健康检查失败，稍后会自动重试")
+        except AntigravityError as exc:
+            log.warning("暂时连不上 Antigravity: %s", exc)
+
+        conn = FeishuLongConnection(self.cfg.feishu.app_id, self.cfg.feishu.app_secret, self.on_message)
+        log.info("bridge ready")
+        conn.start()
+
+
+def _friendly_error(raw: str) -> str:
+    """把底层报错翻译成用户能看懂的说明。"""
+    text = (raw or "").strip()
+    low = text.lower()
+    if "location is not supported" in low:
+        return (
+            "**Google 拒绝了这个地区**\n\n"
+            "Antigravity 调用 Gemini 时google判断当前网络位置不受支持。\n"
+            "请检查代理是否生效（本机出口应在美国），或稍后重试。\n\n"
+            f"原始信息：{text[:200]}"
+        )
+    if "deadline" in low or "timeout" in low:
+        return f"**请求超时**\n\n{text[:300]}"
+    if "quota" in low or "rate" in low:
+        return f"**额度或频率受限**\n\n{text[:300]}"
+    return f"**执行失败**\n\n{text[:400] or '未知错误'}"
+
+
+def setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(name)s | %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
+def main() -> None:
+    bypass_proxy_for_domestic()
+    ensure_domestic_bypass()
+    cfg = Config.load()
+    setup_logging(cfg.bridge.log_level)
+    Bridge(cfg).run()
+
+
+if __name__ == "__main__":
+    main()

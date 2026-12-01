@@ -1,0 +1,257 @@
+"""Antigravity 适配器：通过本地 RPC + agentapi 驱动对话。
+
+已验证接口（Antigravity 2.35.2）：
+  - hub 端口与 csrfToken: ~/.gemini/antigravity/daemon/hub_<port>.json
+  - 创建会话: agentapi new-conversation --model=<m> --title=<t> <prompt>
+  - 发送消息: agentapi send-message <conversation_id> <content>
+  - 读取步骤: POST /exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps
+                body {"cascadeId": "<conversation_id>"}
+                header x-codeium-csrf-token: <token>
+                -> {"steps":[{"type","status","plannerResponse":{"response"}}]}
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+AGENTAPI = Path.home() / ".gemini" / "antigravity" / "bin" / "agentapi"
+DAEMON_DIR = Path.home() / ".gemini" / "antigravity" / "daemon"
+RPC_BASE = "http://{addr}/exa.language_server_pb.LanguageServerService/{method}"
+
+# 步骤类型 -> 给用户看的一行文案
+STEP_LABELS = {
+    "CORTEX_STEP_TYPE_USER_INPUT": "💬 收到指令",
+    "CORTEX_STEP_TYPE_PLANNER_RESPONSE": "🧠 思考",
+    "CORTEX_STEP_TYPE_CODE_ACTION": "📝 改代码",
+    "CORTEX_STEP_TYPE_VIEW_FILE": "📖 读文件",
+    "CORTEX_STEP_TYPE_RUN_COMMAND": "⌨️ 执行命令",
+    "CORTEX_STEP_TYPE_LIST_DIRECTORY": "📂 列目录",
+    "CORTEX_STEP_TYPE_GREP_SEARCH": "🔍 搜索",
+    "CORTEX_STEP_TYPE_SEARCH_WEB": "🌐 联网搜索",
+    "CORTEX_STEP_TYPE_MCP_TOOL": "🔧 调用工具",
+    "CORTEX_STEP_TYPE_TERMINAL": "⌨️ 终端",
+    "CORTEX_STEP_TYPE_ASK_QUESTION": "❓ 提问",
+    "CORTEX_STEP_TYPE_ERROR_MESSAGE": "❌ 出错",
+}
+
+
+@dataclass
+class Step:
+    type: str
+    status: str
+    index: int
+    response: str = ""
+    detail: str = ""
+    error: str = ""
+
+    @property
+    def label(self) -> str:
+        base = STEP_LABELS.get(self.type, self.type.replace("CORTEX_STEP_TYPE_", "").lower())
+        if self.detail:
+            return f"{base} · {self.detail}"
+        return base
+
+    @property
+    def done(self) -> bool:
+        return self.status in ("CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR")
+
+
+@dataclass
+class Turn:
+    conversation_id: str
+    steps: list[Step] = field(default_factory=list)
+    final_text: str = ""
+    error_text: str = ""
+    finished: bool = False
+
+    @property
+    def progress_lines(self) -> list[str]:
+        return [s.label for s in self.steps]
+
+    @property
+    def failed(self) -> bool:
+        return bool(self.error_text)
+
+
+class AntigravityError(RuntimeError):
+    pass
+
+
+class HubInfo:
+    """读取正在运行的 Antigravity language server 的地址与 token。"""
+
+    def __init__(self, addr: str, token: str) -> None:
+        self.addr = addr
+        self.token = token
+
+    @classmethod
+    def discover(cls) -> "HubInfo":
+        if not DAEMON_DIR.is_dir():
+            raise AntigravityError(f"未找到 Antigravity daemon 目录: {DAEMON_DIR}")
+        files = sorted(DAEMON_DIR.glob("hub_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not files:
+            raise AntigravityError("没有 hub_*.json，请确认 Antigravity 正在运行")
+        for f in files:
+            try:
+                data = json.loads(f.read_text())
+            except (OSError, ValueError):
+                continue
+            port = data.get("httpPort")
+            token = data.get("csrfToken")
+            if port and token:
+                return cls(f"127.0.0.1:{port}", token)
+        raise AntigravityError("hub 文件里没有可用的 httpPort / csrfToken")
+
+
+class AntigravityClient:
+    def __init__(self, hub: HubInfo | None = None, model: str = "flash") -> None:
+        self.hub = hub or HubInfo.discover()
+        self.model = model
+
+    # ---------- 低层 ----------
+
+    def _rpc(self, method: str, payload: dict[str, Any], timeout: int = 20) -> dict[str, Any]:
+        import urllib.request
+
+        url = RPC_BASE.format(addr=self.hub.addr, method=method)
+        body = json.dumps(payload).encode()
+        req = urllib.request.Request(url, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("x-codeium-csrf-token", self.hub.token)
+        # 本机回环必须直连，不能被机场代理接管
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+
+    def _agentapi(self, args: list[str], timeout: int = 120) -> dict[str, Any]:
+        env = dict(os.environ)
+        env["ANTIGRAVITY_LS_ADDRESS"] = self.hub.addr
+        env["ANTIGRAVITY_CSRF_TOKEN"] = self.hub.token
+        env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+        env["no_proxy"] = "localhost,127.0.0.1,::1"
+        proc = subprocess.run(
+            [str(AGENTAPI), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+        out = (proc.stdout or "").strip()
+        if not out:
+            raise AntigravityError(f"agentapi 无输出: {proc.stderr.strip()[:200]}")
+        try:
+            return json.loads(out)
+        except ValueError as exc:
+            raise AntigravityError(f"agentapi 返回非 JSON: {out[:200]}") from exc
+
+    # ---------- 高层 ----------
+
+    def health(self) -> bool:
+        try:
+            self._rpc("GetAllCascadeTrajectories", {})
+            return True
+        except Exception:
+            return False
+
+    def new_conversation(self, prompt: str, title: str = "") -> str:
+        args = ["new-conversation", f"--model={self.model}"]
+        if title:
+            args.append(f"--title={title}")
+        args.append(prompt)
+        data = self._agentapi(args)
+        conv = (data.get("response") or {}).get("newConversation") or {}
+        cid = conv.get("conversationId")
+        if not cid:
+            raise AntigravityError(f"未拿到 conversationId: {json.dumps(data)[:200]}")
+        return cid
+
+    def send_message(self, conversation_id: str, content: str, title: str = "") -> None:
+        args = ["send-message"]
+        if title:
+            args.append(f"--title={title}")
+        args += [conversation_id, content]
+        self._agentapi(args)
+
+    def get_steps(self, conversation_id: str) -> list[Step]:
+        data = self._rpc("GetCascadeTrajectorySteps", {"cascadeId": conversation_id})
+        raw = data.get("steps") or []
+        out: list[Step] = []
+        for i, s in enumerate(raw):
+            pr = s.get("plannerResponse") or {}
+            detail = _step_detail(s)
+            err = _step_error(s)
+            out.append(
+                Step(
+                    type=s.get("type", ""),
+                    status=s.get("status", ""),
+                    index=i,
+                    response=(pr.get("response") or "").strip(),
+                    detail=detail,
+                    error=err,
+                )
+            )
+        return out
+
+    def poll_turn(self, conversation_id: str, on_update=None, interval: float = 1.5,
+                  max_wait: float = 900.0) -> Turn:
+        """轮询直到出现终态回复；on_update(turn) 用于流式推送。"""
+        import time
+
+        turn = Turn(conversation_id=conversation_id)
+        deadline = time.time() + max_wait
+        last_sig = None
+        while time.time() < deadline:
+            steps = self.get_steps(conversation_id)
+            turn.steps = steps
+            replies = [s.response for s in steps if s.type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" and s.response]
+            if replies:
+                turn.final_text = replies[-1]
+            errors = [s.error for s in steps if s.type == "CORTEX_STEP_TYPE_ERROR_MESSAGE" and s.error]
+            if errors:
+                turn.error_text = errors[-1]
+            sig = (len(steps), tuple(s.status for s in steps), turn.final_text)
+            if sig != last_sig:
+                last_sig = sig
+                if on_update:
+                    on_update(turn)
+            if (turn.final_text or turn.error_text) and _is_settled(steps):
+                turn.finished = True
+                break
+            time.sleep(interval)
+        if on_update:
+            on_update(turn)
+        return turn
+
+
+def _step_error(step: dict[str, Any]) -> str:
+    """抽取错误步骤里的可读原因。"""
+    node = step.get("errorMessage") or {}
+    err = node.get("error") or {}
+    for key in ("userErrorMessage", "modelErrorMessage", "shortError", "message"):
+        val = err.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:500]
+    return ""
+
+
+def _step_detail(step: dict[str, Any]) -> str:
+    """从各类型步骤里抽一句人类可读的细节（文件名/命令等）。"""
+    for key in ("codeAction", "viewFile", "runCommand", "listDirectory", "grepSearch", "terminal"):
+        node = step.get(key)
+        if isinstance(node, dict):
+            for field_name in ("absolutePath", "filePath", "path", "command", "commandLine", "query", "pattern"):
+                val = node.get(field_name)
+                if isinstance(val, str) and val:
+                    return Path(val).name if "/" in val else val[:60]
+    return ""
+
+
+def _is_settled(steps: list[Step]) -> bool:
+    if not steps:
+        return False
+    return all(s.done for s in steps)

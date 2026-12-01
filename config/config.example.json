@@ -1,0 +1,17 @@
+{
+  "feishu": {
+    "app_id": "cli_xxxxxxxxxxxxxxxx",
+    "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "verification_token": "",
+    "encrypt_key": "",
+    "allowed_open_ids": []
+  },
+  "bridge": {
+    "model": "flash",
+    "max_concurrent": 2,
+    "progress_interval": 2,
+    "max_turn_wait": 1800,
+    "workspace": "/Users/you/Desktop/project",
+    "log_level": "INFO"
+  }
+}

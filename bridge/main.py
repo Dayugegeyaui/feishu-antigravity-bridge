@@ -51,9 +51,13 @@ class Bridge:
 
     # ---------- 入口 ----------
 
-    def on_message(self, msg: IncomingMessage) -> None:
+    def _is_allowed(self, msg: IncomingMessage) -> bool:
+        """白名单校验：未配置则放行，配置了则必须命中。"""
         allowed = self.cfg.feishu.allowed_open_ids
-        if allowed and msg.sender_open_id not in allowed:
+        return (not allowed) or msg.sender_open_id in allowed
+
+    def on_message(self, msg: IncomingMessage) -> None:
+        if not self._is_allowed(msg):
             log.warning("拒绝未授权用户 %s", msg.sender_open_id)
             self.api.reply_text(msg.message_id, "没有权限使用该机器人。")
             return

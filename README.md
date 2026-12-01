@@ -97,19 +97,39 @@ cp config/config.example.json config/config.json
 # 填入 app_id / app_secret
 ```
 
-### 3. 运行
+### 3. 自检
+
+装完先跑一遍，它会逐项检查配置、飞书鉴权、Antigravity 连接，并做一次真实对话：
 
 ```bash
-python3 -m bridge.main
+python3 -m bridge.doctor
+```
+
+全绿再往下走。
+
+### 4. 运行
+
+```bash
+python3 -m bridge        # 前台运行，方便看日志
 ```
 
 看到 `飞书长连接启动中…` 就成功了。在飞书里找到你的机器人，发一句话试试。
 
-### 4. 后台常驻（macOS）
+### 5. 后台常驻（macOS）
 
 ```bash
-cp scripts/com.example.feishu-bridge.plist ~/Library/LaunchAgents/
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.feishu-bridge.plist
+bash scripts/service.sh install    # 安装并启动，开机自启
+bash scripts/service.sh status     # 查看状态
+bash scripts/service.sh restart    # 重启
+bash scripts/service.sh uninstall  # 卸载
+```
+
+日志在 `~/.feishu-antigravity-bridge/bridge.err.log`。
+
+### 6. 跑测试
+
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
 ## 配置说明
@@ -118,10 +138,10 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.feishu-bridg
 | :--- | :--- |
 | `feishu.app_id` / `app_secret` | 飞书应用凭证 |
 | `feishu.allowed_open_ids` | **强烈建议填写**，只允许你自己使用，留空则任何人可用 |
-| `bridge.model` | Antigravity 模型：`flash_lite` / `flash` / `pro` |
+| `bridge.model` | Antigravity 模型别名：`flash_lite` / `flash` / `pro`，也可填模型 ID（如 `MODEL_PLACEHOLDER_M404`） |
 | `bridge.progress_interval` | 进度刷新间隔（秒），默认 2 |
 | `bridge.max_turn_wait` | 单轮最长等待（秒），默认 1800 |
-| `bridge.workspace` | Antigravity 的默认工作目录 |
+| `bridge.workspace` | 预留字段（当前版本 Antigravity 不接受外部指定工作目录） |
 
 ## 前置要求
 

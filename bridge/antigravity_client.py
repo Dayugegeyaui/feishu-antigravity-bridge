@@ -220,6 +220,48 @@ class AntigravityClient:
 
     # ---------- 高层 ----------
 
+    # 权限预设：TURBO 即界面上的「极速模式」，不再弹确认
+    PRESET_TURBO = "AGENT_PERMISSION_PRESET_TURBO"
+    PRESET_AUTO = "AGENT_PERMISSION_PRESET_AUTO"
+    PRESET_DEFAULT = "AGENT_PERMISSION_PRESET_DEFAULT"
+
+    def get_permission_preset(self) -> str:
+        try:
+            data = self._rpc("GetPermissionSettings", {})
+            return str(data.get("globalPreset") or "")
+        except Exception:
+            return ""
+
+    def set_permission_preset(self, preset: str) -> bool:
+        """尝试设置全局权限预设。
+
+        实测：语言服务器没有暴露可写的 HTTP 接口
+        （SetPermissionPreset / UpdatePermissionSettings 均返回 404 或静默无效），
+        该设置由 Antigravity 桌面端在「设置 → Agent」里维护。
+        因此这里只做「尽力尝试 + 读回校验」，失败不抛异常。
+        """
+        for method, body in (
+            ("UpdatePermissionSettings", {"globalPreset": preset}),
+            ("SetPermissionPreset", {"preset": preset}),
+        ):
+            try:
+                self._rpc(method, body)
+            except Exception:
+                continue
+            if self.get_permission_preset() == preset:
+                return True
+        return self.get_permission_preset() == preset
+
+    def turbo_enabled(self) -> bool:
+        """当前是否处于极速模式（TURBO）。"""
+        return self.get_permission_preset() == self.PRESET_TURBO
+
+    def ensure_turbo(self) -> bool:
+        """确保处于极速模式；返回 True 表示当前确实是极速模式。"""
+        if self.turbo_enabled():
+            return True
+        return self.set_permission_preset(self.PRESET_TURBO)
+
     def health(self) -> bool:
         try:
             self._rpc("GetAllCascadeTrajectories", {})

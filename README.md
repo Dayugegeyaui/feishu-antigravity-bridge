@@ -200,11 +200,34 @@ bash scripts/service.sh uninstall  # 卸载
 | `feishu.app_id` / `app_secret` | 飞书应用凭证，也可用环境变量 FEISHU_APP_ID / FEISHU_APP_SECRET |
 | `feishu.allowed_open_ids` | **强烈建议填写**，只允许这些 open_id 使用，留空则任何人可用 |
 | `bridge.model` | 模型别名 flash_lite / flash / pro，或模型 ID（如 MODEL_PLACEHOLDER_M404） |
+| `bridge.turbo` | 是否要求极速模式（自动执行、不弹确认），默认 true |
 | `bridge.progress_interval` | 进度刷新间隔（秒），默认 2 |
 | `bridge.max_turn_wait` | 单轮最长等待（秒），默认 1800 |
 | `bridge.log_level` | INFO / DEBUG，排查问题时用 DEBUG |
 
 环境变量优先级高于配置文件，方便容器化部署。
+
+### 让任务不再卡在「等待确认」
+
+Antigravity 默认会在执行命令前弹确认。远程用飞书时，这会让你在手机上干等。
+
+**解决方式：把权限预设切成「极速」。**
+
+在 Antigravity 里：**设置 → Agent → 权限预设 → 极速（Turbo）**
+
+权限预设的完整取值（接口实测）：
+
+| 预设 | 行为 |
+| :--- | :--- |
+| `TURBO` | **全部自动执行，不打断** ← 远程推荐 |
+| `AUTO` | 自动判断 |
+| `REQUEST_REVIEW` | 每次请求审阅 |
+| `VETTED` | 需审查 |
+| `DEFAULT` / `NONE` | 默认 / 全禁 |
+
+> ⚠️ 本工具**无法**通过接口修改这个设置（语言服务器未暴露可写接口），
+> 只能在 Antigravity 界面里手动切换。发 `/turbo` 可以随时查看当前状态。
+
 
 ---
 

@@ -114,7 +114,7 @@ def help_card() -> dict[str, Any]:
         "**指令**：\n"
         "- /new 开一个新会话（清空上下文）\n"
         "- /status 查看当前会话\n"
-        "- /help 显示本帮助"
+        "- /help 显示本帮助\n\n"
     )
     return {
         "config": {"wide_screen_mode": True},

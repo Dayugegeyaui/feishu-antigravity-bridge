@@ -39,6 +39,8 @@ class FeishuConfig:
 @dataclass
 class BridgeConfig:
     model: str = "flash"
+    # 是否强制「极速模式」（自动执行，不弹确认）
+    turbo: bool = True
     # 每个飞书会话允许的最大并发任务
     max_concurrent: int = 2
     # 卡片刷新间隔（秒）
@@ -74,6 +76,7 @@ class Config:
             b = raw.get("bridge") or {}
             cfg.bridge = BridgeConfig(
                 model=b.get("model", cfg.bridge.model),
+                turbo=bool(b.get("turbo", cfg.bridge.turbo)),
                 max_concurrent=int(b.get("max_concurrent", cfg.bridge.max_concurrent)),
                 progress_interval=float(b.get("progress_interval", cfg.bridge.progress_interval)),
                 max_turn_wait=float(b.get("max_turn_wait", cfg.bridge.max_turn_wait)),

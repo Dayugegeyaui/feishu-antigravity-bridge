@@ -143,6 +143,16 @@ class Bridge:
             self.sessions.reset(msg.chat_id)
             self.api.reply_text(msg.message_id, "已开启新会话，上下文已清空。")
             return
+        if low in ("/turbo", "极速"):
+            client = self.ag()
+            on = client.turbo_enabled()
+            self.api.reply_text(
+                msg.message_id,
+                "当前权限预设：" + (client.get_permission_preset() or "未知")
+                + ("\n\n✅ 已处于极速模式，任务会自动执行" if on else
+                   "\n\n要在 Antigravity 里手动切换：设置 → Agent → 权限预设 → 极速"),
+            )
+            return
         if low in ("/status", "状态"):
             st = self.sessions.get(msg.chat_id)
             parts = ["当前会话: " + (st.conversation_id or "（还没有）")]
@@ -168,6 +178,16 @@ class Bridge:
 
         try:
             client = self.ag()
+            # 确认当前处于极速模式；不是就提示用户去设置里切
+            if self.cfg.bridge.turbo and not client.turbo_enabled():
+                if client.ensure_turbo():
+                    log.info("已启用极速模式（TURBO）")
+                else:
+                    log.warning(
+                        "当前不是极速模式，任务可能需要确认。"
+                        "请在 Antigravity 设置 → Agent 里把权限预设改为「极速」"
+                    )
+
             if reuse:
                 try:
                     client.send_message(st.conversation_id, text, title=text[:40])

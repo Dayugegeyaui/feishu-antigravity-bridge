@@ -156,7 +156,7 @@ class FeishuLongConnection:
         except Exception:
             return None
         if not isinstance(data, P2ImMessageReceiveV1):
-            log.warning("非消息事件: %s", type(data).__name__)
+            log.debug("忽略非消息事件: %s", type(data).__name__)
             return None
         ev = data.event
         msg = ev.message
@@ -180,11 +180,7 @@ class FeishuLongConnection:
         }
 
     def _handle(self, data: Any) -> None:
-        log.info("收到原始事件: %s", type(data).__name__)
-        try:
-            log.info("事件内容: %s", str(data)[:500])
-        except Exception:
-            pass
+        log.debug("收到事件: %s", type(data).__name__)
         body = self._to_body(data)
         if not body:
             return

@@ -90,12 +90,24 @@ class HubInfo:
         self.token = token
 
     @classmethod
-    def discover(cls) -> "HubInfo":
+    def discover(cls, verify: bool = True) -> "HubInfo":
+        """找到当前真正在运行的 Antigravity 语言服务器。
+
+        目录里可能残留多个 hub_*.json（历史进程留下的），
+        所以默认逐个探测 /healthz，只返回真正活着的那个。
+        """
         if not DAEMON_DIR.is_dir():
-            raise AntigravityError(f"未找到 Antigravity daemon 目录: {DAEMON_DIR}")
+            raise AntigravityError(
+                f"未找到 Antigravity 数据目录：{DAEMON_DIR}\n"
+                "请确认已安装并至少启动过一次 Antigravity。"
+            )
         files = sorted(DAEMON_DIR.glob("hub_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
         if not files:
-            raise AntigravityError("没有 hub_*.json，请确认 Antigravity 正在运行")
+            raise AntigravityError(
+                "没有找到 hub_*.json。\n"
+                "这通常表示 Antigravity 没有在运行——请先打开 Antigravity 并登录。"
+            )
+        stale: list[str] = []
         for f in files:
             try:
                 data = json.loads(f.read_text())
@@ -103,9 +115,31 @@ class HubInfo:
                 continue
             port = data.get("httpPort")
             token = data.get("csrfToken")
-            if port and token:
-                return cls(f"127.0.0.1:{port}", token)
+            if not (port and token):
+                continue
+            info = cls(f"127.0.0.1:{port}", token)
+            if not verify or info.alive():
+                return info
+            stale.append(str(port))
+        if stale:
+            raise AntigravityError(
+                "找到了 Antigravity 的端口记录，但服务没有响应："
+                + ", ".join(stale)
+                + "\n请重启 Antigravity 后再试。"
+            )
         raise AntigravityError("hub 文件里没有可用的 httpPort / csrfToken")
+
+    def alive(self, timeout: float = 3.0) -> bool:
+        """探测这个端口上是否真的有语言服务器在跑。"""
+        import urllib.request
+
+        url = f"http://{self.addr}/healthz"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(url, timeout=timeout) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
 
 
 class AntigravityClient:

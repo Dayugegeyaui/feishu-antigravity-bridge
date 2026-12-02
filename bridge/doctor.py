@@ -18,6 +18,76 @@ def _line(icon: str, title: str, detail: str = "") -> None:
     print(f"{icon} {title}" + (f"\n    {detail}" if detail else ""))
 
 
+def check_network() -> None:
+    """网络环境检查：飞书必须直连，Google API 是否可达决定要不要代理。"""
+    import socket
+    import urllib.request
+
+    print("\n— 网络环境 —")
+
+    try:
+        urllib.request.urlopen("https://open.feishu.cn", timeout=8)
+        _line(OK, "飞书开放平台可达")
+    except Exception:
+        try:
+            socket.create_connection(("open.feishu.cn", 443), timeout=8)
+            _line(OK, "飞书开放平台可达")
+        except Exception as exc:
+            _line(BAD, "飞书开放平台不可达", str(exc)[:120])
+            print("      飞书是本工具的必需通路，请检查网络或 DNS")
+
+    host = "https://generativelanguage.googleapis.com/"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    if _reach(opener, host, 6):
+        _line(OK, "Google API 可直连", "当前网络无需代理即可调用模型")
+        return
+
+    if _reach(None, host, 8):
+        _line(OK, "Google API 经代理可达", _proxy_hint())
+        if not _has_proxy_env():
+            _line(WARN, "可能启用了 TUN 模式", "TUN 接管全部流量，NO_PROXY 对它无效")
+            print("      建议在 TUN 配置里把 feishu.cn 设为直连，否则飞书长连接不稳定")
+        return
+
+    _line(BAD, "Google API 直连与代理均失败", "Antigravity 无法调用模型，请先修好代理")
+    print("      检查代理是否开启，或节点是否可用")
+
+
+def _reach(opener, url: str, timeout: float) -> bool:
+    """能拿到任意 HTTP 响应就算可达（404 也算）。"""
+    import urllib.error
+
+    try:
+        if opener is None:
+            urllib.request.urlopen(url, timeout=timeout)
+        else:
+            opener.open(url, timeout=timeout)
+        return True
+    except urllib.error.HTTPError:
+        return True
+    except Exception:
+        return False
+
+
+def _has_proxy_env() -> bool:
+    import os
+
+    keys = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+    return any(os.environ.get(k) for k in keys)
+
+
+def _proxy_hint() -> str:
+    import os
+
+    keys = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+    for k in keys:
+        v = os.environ.get(k)
+        if v:
+            return f"{k}={v}"
+    return "系统代理（未在环境变量中声明）"
+
+
 def check_config() -> bool:
     from .config import Config
 
@@ -108,6 +178,7 @@ def main() -> int:
     print("=" * 56)
     print("Feishu ⇄ Antigravity Bridge 自检")
     print("=" * 56)
+    check_network()
     cfg_ok = check_config()
     if cfg_ok:
         check_feishu_api()

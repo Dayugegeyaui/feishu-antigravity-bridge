@@ -35,19 +35,17 @@ Antigravity 很强，但它锁在桌面上。人在外面、在地铁上、在�
 
 ## 效果
 
-```
-你：帮我把 auth.py 里的 token 过期判断改成提前 5 分钟刷新
+### 执行中：进度实时刷新
 
-🤖 Antigravity（卡片实时更新中）
-- 💬 收到指令
-- 📖 读文件 · auth.py
-- 📝 改代码 · auth.py
-- ⌨️ 执行命令 · pytest tests/test_auth.py
-- 🧠 思考
+![执行中](docs/screenshots/card-progress.png)
 
-✅ 已完成 · 32s
-已把刷新阈值从 0 改为 300 秒，并补了边界测试，全部通过。
-```
+### 完成后：答复 + 执行摘要
+
+![已完成](docs/screenshots/card-answer.png)
+
+### 自检：一条命令查完全链路
+
+![自检](docs/screenshots/doctor.png)
 
 ## 工作原理
 

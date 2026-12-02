@@ -22,6 +22,7 @@ from .channels.feishu import (
     ensure_domestic_bypass,
 )
 from .config import Config, bypass_proxy_for_domestic
+from .prompting import enhance as enhance_prompt
 from .question_flow import build_continuation_prompt, format_questions
 from .session import SessionStore
 
@@ -107,9 +108,15 @@ class Bridge:
             opts = getattr(questions[0], "options", []) or []
             if 0 <= idx < len(opts):
                 answer = str(getattr(opts[idx], "text", answer))
-        # 路径一：官方交互通道（若该版本支持）
         try:
-            self.ag().answer_question(st.conversation_id, [answer])
+            client = self.ag()
+        except Exception as exc:
+            log.error("连接 Antigravity 失败: %s", exc)
+            return False
+
+        # 路径一：官方交互通道（当前版本不可用，保留以备上游开放）
+        try:
+            client.answer_question(st.conversation_id, [answer])
             st.pending_questions = []
             self.sessions.save()
             log.info("已通过交互通道回传选择: %s", answer[:60])
@@ -117,10 +124,10 @@ class Bridge:
         except Exception as exc:
             log.debug("交互通道不可用（%s），改用续接方式", str(exc)[:80])
 
-        # 路径二：降级为「带上下文的续接」，让模型沿用同一会话继续
+        # 路径二：降级为「带上下文的续接」
         try:
             prompt = build_continuation_prompt(questions, answer)
-            self.ag().send_message(st.conversation_id, prompt, title=prompt[:40])
+            client.send_message(st.conversation_id, prompt, title=prompt[:40])
             st.pending_questions = []
             self.sessions.save()
             log.info("已通过续接方式提交选择: %s", answer[:60])
@@ -188,14 +195,17 @@ class Bridge:
                         "请在 Antigravity 设置 → Agent 里把权限预设改为「极速」"
                     )
 
+            # 远程无人值守：追加「少问、直接干」约束
+            effective = enhance_prompt(text, enabled=self.cfg.bridge.autonomous)
+
             if reuse:
                 try:
-                    client.send_message(st.conversation_id, text, title=text[:40])
+                    client.send_message(st.conversation_id, effective, title=text[:40])
                     cid = st.conversation_id
                 except AntigravityError:
-                    cid = client.new_conversation(text, title=text[:40])
+                    cid = client.new_conversation(effective, title=text[:40])
             else:
-                cid = client.new_conversation(text, title=text[:40])
+                cid = client.new_conversation(effective, title=text[:40])
 
             self.sessions.update(msg.chat_id, cid, msg.sender_open_id)
 

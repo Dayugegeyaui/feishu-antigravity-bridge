@@ -9,6 +9,7 @@
   "bridge": {
     "model": "flash",
     "turbo": true,
+    "autonomous": true,
     "max_concurrent": 2,
     "progress_interval": 2,
     "max_turn_wait": 1800,

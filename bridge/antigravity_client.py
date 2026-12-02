@@ -41,6 +41,29 @@ STEP_LABELS = {
 
 
 @dataclass
+class QuestionOption:
+    id: str
+    text: str
+
+
+@dataclass
+class Question:
+    """Antigravity 抛给用户的一个待回答的问题。"""
+
+    index: int
+    prompt: str
+    options: list[QuestionOption] = field(default_factory=list)
+    multi_select: bool = False
+    allow_freeform: bool = True
+
+    def to_card_lines(self) -> list[str]:
+        lines = [self.prompt]
+        for i, opt in enumerate(self.options, start=1):
+            lines.append(f"{i}. {opt.text}")
+        return lines
+
+
+@dataclass
 class Step:
     type: str
     status: str
@@ -48,6 +71,7 @@ class Step:
     response: str = ""
     detail: str = ""
     error: str = ""
+    questions: list[Question] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -60,6 +84,15 @@ class Step:
     def done(self) -> bool:
         return self.status in ("CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR")
 
+    @property
+    def waiting_for_user(self) -> bool:
+        """这一步是否在等用户输入。"""
+        return self.status in (
+            "CORTEX_STEP_STATUS_WAITING",
+            "CORTEX_STEP_STATUS_WAITING_FOR_USER",
+            "CORTEX_STEP_STATUS_PENDING",
+        )
+
 
 @dataclass
 class Turn:
@@ -68,6 +101,8 @@ class Turn:
     final_text: str = ""
     error_text: str = ""
     finished: bool = False
+    waiting: bool = False
+    questions: list[Question] = field(default_factory=list)
 
     @property
     def progress_lines(self) -> list[str]:
@@ -211,6 +246,44 @@ class AntigravityClient:
         args += [conversation_id, content]
         self._agentapi(args)
 
+    def answer_question(self, conversation_id: str, answers: list[str],
+                        step_index: int | None = None) -> dict[str, Any]:
+        """把用户的选择回传给等待中的 ask_question 步骤。
+
+        走 HandleCascadeUserInteraction，实测 body 需要 cascadeId + interaction。
+        """
+        payload: dict[str, Any] = {
+            "cascadeId": conversation_id,
+            "interaction": {
+                "askQuestion": {
+                    "answers": [{"text": a} for a in answers],
+                }
+            },
+        }
+        if step_index is not None:
+            payload["stepIndex"] = step_index
+        try:
+            return self._rpc("HandleCascadeUserInteraction", payload)
+        except Exception as exc:
+            # 不同版本字段名略有差异，回退再试一次
+            alt = {
+                "cascadeId": conversation_id,
+                "userQuestionsResponse": {
+                    "answers": [{"text": a} for a in answers],
+                },
+            }
+            try:
+                return self._rpc("HandleCascadeUserInteraction", alt)
+            except Exception:
+                raise AntigravityError(f"回传选择失败：{exc}") from exc
+
+    def pending_questions(self, conversation_id: str) -> list[Question]:
+        """取出当前正在等待用户回答的问题。"""
+        for step in reversed(self.get_steps(conversation_id)):
+            if step.type == "CORTEX_STEP_TYPE_ASK_QUESTION" and step.waiting_for_user and step.questions:
+                return step.questions
+        return []
+
     def get_steps(self, conversation_id: str) -> list[Step]:
         data = self._rpc("GetCascadeTrajectorySteps", {"cascadeId": conversation_id})
         raw = data.get("steps") or []
@@ -227,6 +300,7 @@ class AntigravityClient:
                     response=(pr.get("response") or "").strip(),
                     detail=detail,
                     error=err,
+                    questions=_step_questions(s),
                 )
             )
         return out
@@ -248,6 +322,17 @@ class AntigravityClient:
             errors = [s.error for s in steps if s.type == "CORTEX_STEP_TYPE_ERROR_MESSAGE" and s.error]
             if errors:
                 turn.error_text = errors[-1]
+            pending = [s for s in steps if s.type == "CORTEX_STEP_TYPE_ASK_QUESTION" and s.waiting_for_user]
+            if pending:
+                turn.questions = [q for s in pending for q in s.questions]
+                turn.waiting = True
+                if on_update:
+                    on_update(turn)
+                # 等用户选择期间不要超时退出
+                deadline = time.time() + max_wait
+                time.sleep(interval)
+                continue
+
             sig = (len(steps), tuple(s.status for s in steps), turn.final_text)
             if sig != last_sig:
                 last_sig = sig
@@ -260,6 +345,40 @@ class AntigravityClient:
         if on_update:
             on_update(turn)
         return turn
+
+
+def _step_questions(step: dict[str, Any]) -> list[Question]:
+    """从 ask_question 步骤里抽出发给用户的问题与选项。
+
+    实测结构：
+      requestedInteraction.askQuestion.questions[] = {
+        "question": "...",
+        "options": [{"id": "1", "text": "TypeScript"}, ...],
+      }
+    """
+    node = step.get("requestedInteraction") or step.get("askQuestion") or {}
+    ask = node.get("askQuestion") or node
+    raw = ask.get("questions") or []
+    out: list[Question] = []
+    for i, q in enumerate(raw):
+        if not isinstance(q, dict):
+            continue
+        opts = []
+        for o in q.get("options") or []:
+            if isinstance(o, dict):
+                opts.append(QuestionOption(id=str(o.get("id", "")), text=str(o.get("text", o.get("label", "")))))
+            elif isinstance(o, str):
+                opts.append(QuestionOption(id=str(len(opts) + 1), text=o))
+        out.append(
+            Question(
+                index=i,
+                prompt=str(q.get("question") or q.get("prompt") or "").strip(),
+                options=opts,
+                multi_select=bool(q.get("is_multi_select") or q.get("multiSelect")),
+                allow_freeform=bool(q.get("allowFreeform", True)),
+            )
+        )
+    return out
 
 
 def _step_error(step: dict[str, Any]) -> str:

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .antigravity_client import AntigravityClient, AntigravityError, HubInfo, Turn
-from .cards import answer_card, error_card, help_card, progress_card
+from .cards import answer_card, error_card, help_card, progress_card, question_card
 from .channels.feishu import (
     FeishuAPI,
     FeishuLongConnection,
@@ -22,6 +22,7 @@ from .channels.feishu import (
     ensure_domestic_bypass,
 )
 from .config import Config, bypass_proxy_for_domestic
+from .question_flow import build_continuation_prompt, format_questions
 from .session import SessionStore
 
 log = logging.getLogger("bridge")
@@ -88,6 +89,48 @@ class Bridge:
 
     # ---------- 单条消息处理 ----------
 
+    def _resolve_pending(self, chat_id: str, text: str) -> bool:
+        """如果该会话正在等待确认，把这条消息当成回答回传给 Antigravity。
+
+        支持两种形式：
+          - 序号（如 "1"）→ 映射到对应选项文本
+          - 任意文字 → 原样回传
+        返回 True 表示已作为回答处理，不再当作新指令。
+        """
+        st = self.sessions.get(chat_id)
+        if not st.conversation_id or not st.pending_questions:
+            return False
+        answer = text.strip()
+        questions = st.pending_questions or []
+        if questions and answer.isdigit():
+            idx = int(answer) - 1
+            opts = getattr(questions[0], "options", []) or []
+            if 0 <= idx < len(opts):
+                answer = str(getattr(opts[idx], "text", answer))
+        # 路径一：官方交互通道（若该版本支持）
+        try:
+            self.ag().answer_question(st.conversation_id, [answer])
+            st.pending_questions = []
+            self.sessions.save()
+            log.info("已通过交互通道回传选择: %s", answer[:60])
+            return True
+        except Exception as exc:
+            log.debug("交互通道不可用（%s），改用续接方式", str(exc)[:80])
+
+        # 路径二：降级为「带上下文的续接」，让模型沿用同一会话继续
+        try:
+            prompt = build_continuation_prompt(questions, answer)
+            self.ag().send_message(st.conversation_id, prompt, title=prompt[:40])
+            st.pending_questions = []
+            self.sessions.save()
+            log.info("已通过续接方式提交选择: %s", answer[:60])
+            return True
+        except Exception as exc:
+            log.error("提交选择失败: %s", exc)
+            st.pending_questions = []
+            self.sessions.save()
+            return False
+
     def _handle(self, job: Job) -> None:
         msg = job.msg
         text = msg.text.strip()
@@ -102,8 +145,15 @@ class Bridge:
             return
         if low in ("/status", "状态"):
             st = self.sessions.get(msg.chat_id)
-            info = ("当前会话: " + (st.conversation_id or "（还没有）"))
-            self.api.reply_text(msg.message_id, info)
+            parts = ["当前会话: " + (st.conversation_id or "（还没有）")]
+            if st.pending_questions:
+                parts.append(f"⚠️ 有 {len(st.pending_questions)} 个待确认问题，直接回复序号或文字即可")
+            self.api.reply_text(msg.message_id, "\n".join(parts))
+            return
+
+        # 正在等待确认时，这条消息就是答复
+        if self._resolve_pending(msg.chat_id, text):
+            self.api.reply_text(msg.message_id, "已收到你的选择，继续执行…")
             return
 
         started = time.time()
@@ -131,8 +181,20 @@ class Bridge:
 
             last_push = [0.0]
 
+            asked = [False]
+
             def on_update(turn: Turn) -> None:
                 now = time.time()
+                if turn.waiting and turn.questions and not asked[0]:
+                    # 一次性把待确认问题推成卡片，并记录等待状态
+                    asked[0] = True
+                    self.sessions.set_pending(msg.chat_id, turn.questions)
+                    self.api.patch_card(
+                        card_id,
+                        question_card("Antigravity 需要你确认", turn.questions, conv=cid),
+                    )
+                    log.info("会话 %s 等待用户确认（%d 个问题）", cid, len(turn.questions))
+                    return
                 if now - last_push[0] < self.cfg.bridge.progress_interval and not turn.finished:
                     return
                 last_push[0] = now

@@ -17,6 +17,44 @@ def _truncate(text: str, limit: int = MAX_BODY) -> str:
     return text[: limit - 30] + "\n\n…（内容过长已截断）"
 
 
+def question_card(title: str, questions: list, conv: str = "") -> dict[str, Any]:
+    """需要用户确认/选择时推送的卡片。
+
+    每个问题给出编号选项；按钮的 value 里带上会话与选项文本，
+    点击后由桥接服务回传给 Antigravity。
+    """
+    elements: list[dict[str, Any]] = []
+    for qi, q in enumerate(questions):
+        prompt = getattr(q, "prompt", "") or "请确认"
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": f"**{prompt}**"}})
+        opts = getattr(q, "options", []) or []
+        if opts:
+            lines = [f"{i}. {getattr(o, 'text', o)}" for i, o in enumerate(opts, start=1)]
+            elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}})
+        for oi, o in enumerate(opts[:6]):
+            label = str(getattr(o, "text", o))[:40]
+            elements.append({
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": label},
+                "type": "primary" if oi == 0 else "default",
+                "value": {"action": "answer", "conv": conv, "q": qi, "text": label},
+            })
+        if qi < len(questions) - 1:
+            elements.append({"tag": "hr"})
+    elements.append({
+        "tag": "note",
+        "elements": [{"tag": "plain_text", "content": "点按钮选择，或直接回复文字"}],
+    })
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": "orange",
+            "title": {"tag": "plain_text", "content": title[:60] or "需要你确认"},
+        },
+        "elements": elements,
+    }
+
+
 def progress_card(title: str, lines: list[str], done: bool = False, elapsed: float = 0.0) -> dict[str, Any]:
     """执行中/完成的进度卡片。"""
     header_tpl = "green" if done else "blue"

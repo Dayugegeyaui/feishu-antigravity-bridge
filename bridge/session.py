@@ -26,6 +26,8 @@ class SessionState:
     conversation_id: str = ""
     user_open_id: str = ""
     turns: int = 0
+    # 正在等待用户确认的问题（非空表示当前会话卡在确认环节）
+    pending_questions: list = field(default_factory=list)
 
 
 class SessionStore:
@@ -73,6 +75,12 @@ class SessionStore:
         st = self.get(chat_id)
         st.conversation_id = ""
         st.turns = 0
+        st.pending_questions = []
+        self.save()
+
+    def set_pending(self, chat_id: str, questions: list) -> None:
+        st = self.get(chat_id)
+        st.pending_questions = questions or []
         self.save()
 
     def update(self, chat_id: str, conversation_id: str, user_open_id: str = "") -> None:
